@@ -1,7 +1,6 @@
 import copy
 import numpy as np
 from collections.abc import Callable, Sequence
-from typing import Optional
 
 from scipy.stats import multivariate_normal, norm, uniform
 
@@ -10,10 +9,12 @@ from ..base import Property
 from ..functions import cholesky_eps
 from ..models.transition import TransitionModel
 from ..predictor.particle import MultiModelPredictor
+from ..random import RandomMixIn
+from ..types.orderedset import OrderedSet
 from ..types.state import ParticleState
 
 
-class MCMCRegulariser(Regulariser):
+class MCMCRegulariser(RandomMixIn, Regulariser):
     """Markov chain Monte-Carlo (MCMC) move steps, or regularisation steps, can be implemented in
     particle filters to prevent sample impoverishment that results from resampling.
     One way of avoiding this is to only perform resampling when deemed necessary by some measure
@@ -45,11 +46,6 @@ class MCMCRegulariser(Regulariser):
             "of the unconstrained particles and should accept a :class:`~.ParticleState` "
             "object and return an array-like object of logical indices. "
     )
-    seed: Optional[int] = Property(default=None, doc="Seed for random number generation")
-
-    def __init__(self, *args, **kwargs):
-        super().__init__(*args, **kwargs)
-        self.random_state = np.random.RandomState(self.seed) if self.seed is not None else None
 
     def _transition_prior(self, prior, posterior, **kwargs):
         hypothesis = posterior.hypothesis[0] if isinstance(posterior.hypothesis, Sequence) \
@@ -66,7 +62,8 @@ class MCMCRegulariser(Regulariser):
         else:
             return prior
 
-    def regularise(self, prior, posterior, random_state=None, **kwargs):
+    def regularise(self, prior, posterior, random_state=None, default_random_state=None,
+                   **kwargs):
         """Regularise the particles
 
         Parameters
@@ -75,10 +72,12 @@ class MCMCRegulariser(Regulariser):
             prior particle distribution.
         posterior : :class:`~.ParticleState` type
             posterior particle distribution.
-        random_state : :class:`numpy.random.RandomState`, optional
-            Random state used for the particle moves and acceptance step. Defaults to the
-            regulariser's own random state if :attr:`seed` is set, otherwise numpy's global
-            random state.
+        random_state : :data:`~stonesoup.random.RandomStateType`, optional
+            Random state used for the particle moves and acceptance step. Default `None`, where
+            the regulariser's own random state is used (see :mod:`stonesoup.random`).
+        default_random_state : :data:`~stonesoup.random.RandomStateType`, optional
+            Random state used if the regulariser is unseeded, typically that of the component using
+            it (see :mod:`stonesoup.random`).
 
         Returns
         -------
@@ -94,10 +93,10 @@ class MCMCRegulariser(Regulariser):
 
         hypotheses = posterior.hypothesis if isinstance(posterior.hypothesis, Sequence) \
             else [posterior.hypothesis]
-        detections = {hypothesis.measurement for hypothesis in hypotheses if hypothesis}
+        detections = OrderedSet(hypothesis.measurement for hypothesis in hypotheses if hypothesis)
 
         if detections:
-            random_state = random_state if random_state is not None else self.random_state
+            random_state = self._get_random_state(random_state, default_random_state)
             ndim = prior.state_vector.shape[0]
             nparticles = len(posterior)
 

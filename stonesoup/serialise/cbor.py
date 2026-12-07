@@ -57,10 +57,12 @@ import cbor2
 import numpy as np
 
 from ..base import Base, Property
+from ..random import random_state_from_dict, random_state_to_dict
 from ..sensor.sensor import Sensor
 from ..types.angle import Angle
 from ..types.array import Matrix, StateVector
 from ..types.numeric import Probability
+from ..types.orderedset import OrderedSet
 from ..types.state import ParticleState
 from .yaml import get_class
 
@@ -162,7 +164,10 @@ class CBOR:
             datetime.datetime: self._encode_datetime,
             datetime.timedelta: _encode_timedelta,
             deque: _encode_deque,
+            OrderedSet: _encode_ordered_set,
             Probability: _encode_probability,
+            np.random.RandomState: _encode_random_state,
+            np.random.Generator: _encode_random_state,
         }
         # Type specific encoders, for subclasses (checked in order)
         self._multi_encoders = [
@@ -180,8 +185,11 @@ class CBOR:
             type_name(datetime.datetime): datetime.datetime.fromisoformat,  # Naive
             type_name(datetime.timedelta): datetime.timedelta,
             type_name(deque): deque,
+            type_name(OrderedSet): OrderedSet,
             type_name(Path): Path,
             type_name(Probability): lambda log_value: Probability(log_value, log_value=True),
+            **{name: lambda state, class_=class_: random_state_from_dict(class_, state)
+               for class_, name in _RANDOM_STATE_NAMES.items()},
         }
         for class_ in _all_subclasses(Angle):
             self._decoders[type_name(class_)] = class_
@@ -198,8 +206,9 @@ class CBOR:
         self._semantic_decoders = {
             TAG_OBJECT: self._decode_object,
             TAG_MULTI_DIM_ARRAY: _decode_multi_dim_array,
-            # Avoid set contents being decoded as immutable (e.g. Track states as tuple)
-            TAG_SET: lambda value, immutable: frozenset(value) if immutable else set(value),
+            # Avoid set contents being decoded as immutable (e.g. Track states as tuple), and
+            # keep order of sets as stored
+            TAG_SET: lambda value, immutable: frozenset(value) if immutable else OrderedSet(value),
         }
         for tag, dtype in _TYPED_ARRAY_TAGS.items():
             self._semantic_decoders[tag] = (
@@ -468,9 +477,43 @@ def _encode_path(encoder, obj):
     _encode_object(encoder, type_name(Path), str(obj))
 
 
+_RANDOM_STATE_NAMES = {
+    np.random.RandomState: "numpy.random.RandomState",
+    np.random.Generator: "numpy.random.Generator",
+}
+
+
+def _encode_random_state_data(encoder, value):
+    # Encoded directly, avoiding temporary containers being marked as shareable
+    if isinstance(value, dict):
+        encoder.encode_length(_MAJOR_MAP, len(value))
+        for key, item in value.items():
+            encoder.encode(key)
+            _encode_random_state_data(encoder, item)
+    elif isinstance(value, np.ndarray):
+        _encode_multi_dim_array(encoder, value)
+    else:
+        encoder.encode(value)
+
+
+@cbor2.shareable_encoder
+def _encode_random_state(encoder, obj):
+    """Encode numpy.random.RandomState or numpy.random.Generator, with its full state (see
+    :func:`~.random_state_to_dict`)."""
+    encoder.encode_length(_MAJOR_TAG, TAG_OBJECT)
+    encoder.encode_length(_MAJOR_ARRAY, 2)
+    encoder.encode(_RANDOM_STATE_NAMES[type(obj)])
+    _encode_random_state_data(encoder, random_state_to_dict(obj))
+
+
 @cbor2.shareable_encoder
 def _encode_deque(encoder, obj):
     _encode_object(encoder, type_name(deque), list(obj), obj.maxlen)
+
+
+@cbor2.shareable_encoder
+def _encode_ordered_set(encoder, obj):
+    _encode_object(encoder, type_name(OrderedSet), list(obj))
 
 
 def _json_object(value, immutable):
