@@ -1,11 +1,27 @@
+import numpy as np
+
 from .base import Hypothesiser
 from ..base import Property
-from ..measures import Measure
+from ..measures import Measure, Euclidean, EuclideanWeighted, SquaredMahalanobis, Mahalanobis
 from ..predictor import Predictor
+from ..types.array import StateVectors
 from ..types.detection import MissedDetection
 from ..types.hypothesis import SingleDistanceHypothesis
 from ..types.multihypothesis import MultipleHypothesis
+from ..types.state import State
 from ..updater import Updater
+
+#: Measure ``__call__`` implementations known to accept a ``state2`` holding several state
+#: vectors as columns (shape (n, m)) and to return one distance per column, each equal to the
+#: distance computed for that column on its own. Matched by the method itself, not by class, so
+#: a subclass that overrides ``__call__`` is measured one detection at a time.
+_STACKABLE_MEASURE_CALLS = frozenset({
+    Euclidean.__call__, EuclideanWeighted.__call__,
+    SquaredMahalanobis.__call__, Mahalanobis.__call__})
+
+#: Smallest group of detections measured in one call: below this, building the stacked state
+#: costs about as much as the separate measure calls it saves.
+_MIN_STACKED = 3
 
 
 class DistanceHypothesiser(Hypothesiser):
@@ -68,7 +84,9 @@ class DistanceHypothesiser(Hypothesiser):
                 self.missed_distance
                 ))
 
-        # True detection hypotheses
+        # Predictions and measurement predictions for each detection. The predictor and updater
+        # are called once per detection, in order, as they may not cache their results.
+        candidates = list()
         for detection in detections:
 
             # Re-evaluate prediction
@@ -79,11 +97,16 @@ class DistanceHypothesiser(Hypothesiser):
                 prediction = self.predictor.predict(
                     track, timestamp=detection.timestamp, **kwargs)
 
-            # Compute measurement prediction and distance measure
+            # Compute measurement prediction
             measurement_prediction = self.updater.predict_measurement(
                 prediction, detection.measurement_model, **kwargs)
-            distance = self.measure(measurement_prediction, detection)
+            candidates.append((detection, prediction, measurement_prediction))
 
+        # Distance measure, for each detection
+        distances = self._distances(candidates)
+
+        for (detection, prediction, measurement_prediction), distance in zip(
+                candidates, distances):
             if self.include_all or distance < self.missed_distance:
                 # True detection hypothesis
                 hypotheses.append(
@@ -94,3 +117,41 @@ class DistanceHypothesiser(Hypothesiser):
                         measurement_prediction))
 
         return MultipleHypothesis(sorted(hypotheses, reverse=True))
+
+    def _distances(self, candidates):
+        """Distance between each detection and its measurement prediction.
+
+        Where the measure accepts stacked states (see ``_STACKABLE_MEASURE_CALLS``), the
+        detections that share a measurement prediction (as cached predictors and updaters
+        return for detections with the same timestamp and measurement model) are measured in
+        one call; otherwise, and for groups smaller than ``_MIN_STACKED``, the measure is called
+        per detection.
+        """
+        if len(candidates) < _MIN_STACKED \
+                or type(self.measure).__call__ not in _STACKABLE_MEASURE_CALLS:
+            return [self.measure(measurement_prediction, detection)
+                    for detection, _, measurement_prediction in candidates]
+
+        # Group candidate indices by measurement prediction (by identity)
+        groups = dict()
+        for index, (_, _, measurement_prediction) in enumerate(candidates):
+            groups.setdefault(id(measurement_prediction), []).append(index)
+
+        distances = [None] * len(candidates)
+        for indices in groups.values():
+            measurement_prediction = candidates[indices[0]][2]
+            if len(indices) >= _MIN_STACKED:
+                state_vectors = [getattr(candidates[index][0], 'mean',
+                                         candidates[index][0].state_vector)
+                                 for index in indices]
+                shapes = {vector.shape for vector in state_vectors}
+                if len(shapes) == 1 and len(shape := shapes.pop()) == 2 and shape[1] == 1:
+                    stacked = State(np.hstack(state_vectors).view(StateVectors))
+                    group_distances = np.atleast_1d(
+                        self.measure(measurement_prediction, stacked))
+                    for index, distance in zip(indices, group_distances):
+                        distances[index] = distance
+                    continue
+            for index in indices:
+                distances[index] = self.measure(measurement_prediction, candidates[index][0])
+        return distances
